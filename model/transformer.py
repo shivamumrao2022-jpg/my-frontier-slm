@@ -9,14 +9,14 @@ from torch.utils.checkpoint import checkpoint
 @dataclass
 class ModelConfig:
     vocab_size: int = 16384      # Matches tokenizer/tokenizer.json
-    d_model: int = 768           # Embedding dimension (scaled up)
+    d_model: int = 768           # Embedding dimension
     n_layers: int = 18           # Number of Transformer blocks (~126M params)
     n_heads: int = 12            # Query attention heads
     n_kv_heads: int = 4          # Key/Value heads (Grouped-Query Attention)
-    max_seq_len: int = 1024      # Context window length (2x longer)
-    dropout: float = 0.0         # Usually 0.0 for modern pre-training
+    max_seq_len: int = 1024      # Context window length
+    dropout: float = 0.0
     rope_theta: float = 10000.0
-    use_checkpoint: bool = True  # Saves VRAM during training
+    use_checkpoint: bool = True  # Auto-disabled on 16GB+ GPUs by pretrain.py
 
 
 class RMSNorm(nn.Module):
@@ -26,26 +26,30 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        norm = x.pow(2).mean(-1, keepdim=True)
-        return x * torch.rsqrt(norm + self.eps) * self.weight
+        if hasattr(F, "rms_norm"):
+            return F.rms_norm(x, (self.weight.shape[0],), self.weight.to(x.dtype), self.eps)
+        x_f32 = x.float()
+        norm = x_f32.pow(2).mean(-1, keepdim=True)
+        return (x_f32 * torch.rsqrt(norm + self.eps)).to(x.dtype) * self.weight.to(x.dtype)
 
 
 def precompute_rope(head_dim: int, max_seq_len: int, theta: float = 10000.0):
     freqs = 1.0 / (theta ** (torch.arange(0, head_dim, 2).float() / head_dim))
     t = torch.arange(max_seq_len).float()
     angles = torch.outer(t, freqs)
-    return torch.cos(angles), torch.sin(angles)
+    # Pre-repeat & pre-shape to (1, 1, max_seq_len, head_dim) once
+    cos = torch.cos(angles).repeat_interleave(2, dim=-1).unsqueeze(0).unsqueeze(0)
+    sin = torch.sin(angles).repeat_interleave(2, dim=-1).unsqueeze(0).unsqueeze(0)
+    return cos, sin
 
 
 def apply_rope(x, cos, sin):
-    # x: (B, n_heads, T, head_dim)
+    # x: (B, n_heads, T, head_dim) — cast cos/sin to x.dtype so FP16 stays FP16
     T = x.size(2)
-    cos = cos[:T].unsqueeze(0).unsqueeze(0)
-    sin = sin[:T].unsqueeze(0).unsqueeze(0)
+    cos = cos[:, :, :T, :].to(dtype=x.dtype)
+    sin = sin[:, :, :T, :].to(dtype=x.dtype)
     x1, x2 = x[..., ::2], x[..., 1::2]
     rotated = torch.stack((-x2, x1), dim=-1).flatten(-2)
-    cos = cos.repeat_interleave(2, dim=-1)
-    sin = sin.repeat_interleave(2, dim=-1)
     return (x * cos) + (rotated * sin)
 
 
@@ -76,8 +80,16 @@ class GroupedQueryAttention(nn.Module):
         k = apply_rope(k, cos, sin)
 
         if self.n_rep > 1:
-            k = k.repeat_interleave(self.n_rep, dim=1)
-            v = v.repeat_interleave(self.n_rep, dim=1)
+            k = (
+                k[:, :, None, :, :]
+                .expand(B, self.n_kv_heads, self.n_rep, T, self.head_dim)
+                .reshape(B, self.n_heads, T, self.head_dim)
+            )
+            v = (
+                v[:, :, None, :, :]
+                .expand(B, self.n_kv_heads, self.n_rep, T, self.head_dim)
+                .reshape(B, self.n_heads, T, self.head_dim)
+            )
 
         y = F.scaled_dot_product_attention(
             q, k, v,
@@ -166,17 +178,3 @@ class FrontierSLM(nn.Module):
             next_tok = torch.multinomial(probs, num_samples=1)
             idx = torch.cat((idx, next_tok), dim=1)
         return idx
-
-
-if __name__ == "__main__":
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    cfg = ModelConfig()
-    model = FrontierSLM(cfg).to(device)
-    params = sum(p.numel() for p in model.parameters()) / 1e6
-    print(f"FrontierSLM initialized on {device} | Parameters: {params:.2f}M")
-
-    # Dummy forward pass sanity check
-    x = torch.randint(0, cfg.vocab_size, (2, 128), device=device)
-    y = torch.randint(0, cfg.vocab_size, (2, 128), device=device)
-    logits, loss = model(x, y)
-    print(f"Logits shape: {tuple(logits.shape)} | Initial loss: {loss.item():.4f} (expected ~{math.log(cfg.vocab_size):.2f})")
